@@ -48,6 +48,24 @@ module load climate-utils
 # Start total timer
 start_time=$(date +%s)
 
+# Store the process ID for tracking ncremap temporary files
+SCRIPT_PID=$$
+
+# Create unique identifier for this process to avoid conflicts with parallel jobs
+# Combines: process ID, SLURM job ID (if available), array task ID (if available), and nanosecond timestamp
+UNIQUE_ID="${SCRIPT_PID}_${SLURM_JOB_ID:-none}_${SLURM_ARRAY_TASK_ID:-none}_$(date +%s%N)"
+echo "Unique process identifier: $UNIQUE_ID"
+
+# Create a unique temporary directory for ncremap operations
+# This ensures ncremap child processes use our controlled temp space
+NCREMAP_TMP_DIR="/tmp/ncremap_${UNIQUE_ID}"
+mkdir -p "$NCREMAP_TMP_DIR"
+export TMPDIR="$NCREMAP_TMP_DIR"
+echo "ncremap temp directory: $NCREMAP_TMP_DIR"
+
+# Set up cleanup trap to ensure temp directory is removed even if script fails
+trap 'rm -rf "$NCREMAP_TMP_DIR" 2>/dev/null' EXIT
+
 # Chunking and compression settings for netCDF4 output
 # Optimized for column-wise operations (vertical max, echo-top) and horizontal gradients
 chunk_time=1      # Chunk size for time dimension (1 = one timestep per chunk, 0 = no chunking)
@@ -74,17 +92,17 @@ timestamp=$(echo "$refl_basename" | grep -oP '\d{4}-\d{2}-\d{2}-\d+')
 date_part=$(echo "$timestamp" | grep -oP '\d{4}-\d{2}-\d{2}')
 seconds_part=$(echo "$timestamp" | grep -oP '\d+$')
 # Convert seconds to HHMMSS format
-hours=$((seconds_part / 3600))
-minutes=$(((seconds_part % 3600) / 60))
-secs=$((seconds_part % 60))
+hours=$((10#$seconds_part / 3600))
+minutes=$(((10#$seconds_part % 3600) / 60))
+secs=$((10#$seconds_part % 60))
 hhmmss=$(printf "%02d%02d%02d" $hours $minutes $secs)
 # Create new timestamp with HHMMSS format
 timestamp_hhmmss="${date_part}-${hhmmss}"
 
-# Define temporary filenames
-tmp_refl="${tmp_dir}/tmp_refl_${timestamp}.nc"
-tmp_geop="${tmp_dir}/tmp_geop_${timestamp}.nc"
-tmp_combined="${tmp_dir}/tmp_combined_${timestamp}.nc"
+# Define temporary filenames with unique identifier
+tmp_refl="${tmp_dir}/tmp_refl_${UNIQUE_ID}_${timestamp}.nc"
+tmp_geop="${tmp_dir}/tmp_geop_${UNIQUE_ID}_${timestamp}.nc"
+tmp_combined="${tmp_dir}/tmp_combined_${UNIQUE_ID}_${timestamp}.nc"
 out_geop="${tmp_dir}/scream.z_mid_p_mid.5min.INSTANT.nmins_x5.${timestamp_hhmmss}.nc"
 
 echo "========================================================================"
@@ -145,6 +163,12 @@ step3_end=$(date +%s)
 step3_time=$((step3_end - step3_start))
 echo "  Done: $tmp_combined (temporary, uncompressed)"
 echo "  Step 3 time: ${step3_time}s"
+
+# Clean up temporary files immediately after combining (aggressive cleanup)
+echo "  Cleaning up: $tmp_refl (no longer needed)"
+rm -f "$tmp_refl"
+echo "  Cleaning up: $tmp_geop (no longer needed)"
+rm -f "$tmp_geop"
 
 # Step 4: Split into individual 5-minute files with processing
 echo ""
@@ -209,8 +233,8 @@ for (( itime=0; itime<ntimes; itime++ )); do
     # Create output filename
     out_file="${out_dir}/scream.diag_equiv_reflectivity.5min.INSTANT.nmins_x5.${timestamp_out}.nc"
     
-    # Create temporary file for this timestep
-    tmp_timestep="${tmp_dir}/tmp_timestep_${timestamp_out}.nc"
+    # Create temporary file for this timestep (no longer used directly, but kept for reference)
+    tmp_timestep="${tmp_dir}/tmp_timestep_${UNIQUE_ID}_${timestamp_out}.nc"
     
     # Extract this time step and apply processing in one step
     # Remove unwanted variables AND apply netCDF4, compression, and chunking
@@ -233,18 +257,45 @@ echo "  Applied: dimension/variable renaming, removed ilev/lat_bnds/lon_bnds"
 echo "  Applied: netCDF4 format, deflate level ${deflate_level}, chunking (1,${chunk_lev},${chunk_lat},${chunk_lon})"
 echo "  Step 4 time: ${step4_time}s"
 
-# Step 5: Clean up temporary files
+# Clean up combined file immediately after splitting (aggressive cleanup)
+echo "  Cleaning up: $tmp_combined (no longer needed)"
+rm -f "$tmp_combined"
+
+# Step 5: Summary of cleanup
 echo ""
-echo "Step 5: Cleaning up temporary files..."
-step5_start=$(date +%s)
-rm -f "$tmp_refl" "$tmp_geop" "$tmp_combined"
-step5_end=$(date +%s)
-step5_time=$((step5_end - step5_start))
-echo "  Removed: $tmp_refl"
-echo "  Removed: $tmp_geop"
-echo "  Removed: $tmp_combined"
+echo "Step 5: Cleanup summary..."
+echo "  All temporary files removed immediately after use (aggressive cleanup)"
 echo "  Kept: $out_geop (contains z_mid and p_mid)"
-echo "  Step 5 time: ${step5_time}s"
+
+# Step 6: Clean up /tmp files created by this process
+echo ""
+echo "Step 6: Cleaning up /tmp files created by this process..."
+step6_start=$(date +%s)
+
+# Clean up the dedicated ncremap temp directory
+if [ -d "$NCREMAP_TMP_DIR" ]; then
+    ncremap_files=$(find "$NCREMAP_TMP_DIR" -type f 2>/dev/null | wc -l)
+    rm -rf "$NCREMAP_TMP_DIR"
+    echo "  Removed ncremap temp directory with $ncremap_files files: $NCREMAP_TMP_DIR"
+else
+    echo "  No ncremap temp directory to clean up"
+fi
+
+# Also clean up any leftover temporary files with this process's unique ID in the work directory
+tmp_leftover=$(find "${tmp_dir}" -name "*${UNIQUE_ID}*" 2>/dev/null | wc -l)
+if [ $tmp_leftover -gt 0 ]; then
+    echo "  WARNING: Found $tmp_leftover leftover temp files with unique ID $UNIQUE_ID"
+    find "${tmp_dir}" -name "*${UNIQUE_ID}*" -delete 2>/dev/null
+    echo "  Removed leftover temporary files from work directory"
+fi
+
+if [ ! -d "$NCREMAP_TMP_DIR" ] && [ $tmp_leftover -eq 0 ]; then
+    echo "  All temporary files cleaned successfully"
+fi
+
+step6_end=$(date +%s)
+step6_time=$((step6_end - step6_start))
+echo "  Step 6 time: ${step6_time}s"
 
 # Calculate total time
 end_time=$(date +%s)
